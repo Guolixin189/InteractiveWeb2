@@ -1,0 +1,919 @@
+let map = L.map("map", {
+  worldCopyJump: true,
+  minZoom: 1.5,
+  zoomControl: true,
+}).setView([20, 0], 2);
+
+L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
+  maxZoom: 19,
+  attribution: "&copy; OpenStreetMap",
+}).addTo(map);
+
+let cityMarker = null;
+
+async function fetchJSON(url, opts = {}) {
+  try {
+    const res = await fetch(url, opts);
+    const ct = res.headers.get("content-type") || "";
+    const text = await res.text();
+    if (ct.includes("application/json") || ct.includes("application/ld+json")) {
+      try {
+        return JSON.parse(text);
+      } catch (e) {
+        console.warn(
+          "Expected JSON but parse failed for:",
+          url,
+          text.slice(0, 300)
+        );
+        throw new Error("Invalid JSON from " + url);
+      }
+    }
+    try {
+      return JSON.parse(text);
+    } catch (e) {
+      return text;
+    }
+  } catch (err) {
+    console.error("fetchJSON error for", url, err);
+    throw err;
+  }
+}
+
+const elSlideshow = document.getElementById("slideshow");
+const elPref = document.getElementById("pref");
+const elGo = document.getElementById("go");
+const elErr = document.getElementById("err");
+const drawer = document.getElementById("drawer");
+const drawerToggle = document.getElementById("drawerToggle");
+const closeDrawer =
+  document.getElementById("closeDrawer") || drawer.querySelector(".close");
+
+const cityTitle = document.getElementById("cityTitle");
+
+const weatherNow = document.getElementById("weatherNow");
+const sights = document.getElementById("sights");
+const vibe = document.getElementById("vibe");
+const distance = document.getElementById("distance");
+const suggestCache = new Map();
+
+function normKey(s) {
+  return s.trim().toLowerCase();
+}
+
+drawerToggle.onclick = () => drawer.classList.toggle("open");
+closeDrawer.onclick = () => drawer.classList.remove("open");
+
+elPref.addEventListener("keydown", (e) => {
+  if (e.key === "Enter") run();
+});
+elGo.addEventListener("click", run);
+async function askAI(prompt) {
+  const res = await fetch("https://cse2004.com/api/openai/responses", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: "Bearer mtddadfge20b",
+    },
+    body: JSON.stringify({ input: prompt }),
+  });
+  return res.json();
+}
+// function buildPrompt(userPref) {
+//   return `
+// You are a travel recommender. Output ONLY valid JSON. No prose, no code fences.
+
+// User input:
+// "${userPref}"
+
+// Rules:
+// - If the input mentions a COUNTRY or REGION (e.g., "somewhere in China", "in Northern Italy"), return 6–8 UNIQUE cities **within that country/region**.
+// - If the input already looks like a specific place (e.g., "Qinzhou, Guangxi, China"), return that exact place (and include it in the list as a single city).
+// - Otherwise (abstract preferences like "warm romantic beach"), return 6–8 UNIQUE cities that match.
+
+// Return ONLY this JSON (no extra keys):
+// {
+//   "cities": [
+//     {
+//       "city": "<City name in English>",
+//       "country": "<Country in English>",
+//       "geocode_query": "<City, Country>",
+//       "short_reason": "<One sentence reason>",
+//       "must_see": ["<Place1>","<Place2>","<Place3>"],
+//       "vibe": ["<tag1>","<tag2>"],
+//       "best_season": "<short season>",
+//       "image_query": "<short query>"
+//     }
+//   ]
+// }
+
+// Constraints:
+// - English only.
+// - "geocode_query" MUST be exactly "City, Country".
+// - 6–8 cities, all unique. Do NOT include Osaka unless it’s truly appropriate.
+// - Output JSON only.
+// `.trim();
+// }
+
+function buildPrompt(userPref, exclude = []) {
+  // 浏览器侧无法调采样温度，这里用随机盐值 + 排除清单来制造“每次不同”
+  const salt = Math.random().toString(36).slice(2, 8);
+
+  return `
+You are a travel recommender. Output ONLY valid JSON. No prose, no code fences.
+
+User input:
+"${userPref}"
+
+Instructions:
+- If the input contains a COUNTRY, REGION, or CITY name (e.g. "somewhere in China", "Qinzhou Guangxi China"), you MUST pick cities INSIDE that geography.
+- If it is already a specific city (e.g. "Qinzhou, Guangxi, China"), return that exact city as the ONLY element in the list.
+- Otherwise (abstract preferences like "warm romantic beach"), return 6–8 UNIQUE cities that match.
+- Use ENGLISH names only.
+- Each city must have geocode_query exactly "City, Country".
+- Produce a DIFFERENT selection each time (diversify). token:${salt}
+- EXCLUDE any of these cities (case-insensitive): ${JSON.stringify(exclude)}
+
+Return EXACTLY this JSON and nothing else:
+{
+  "cities": [
+    {
+      "city": "<City name in English>",
+      "country": "<Country in English>",
+      "geocode_query": "<City, Country>",
+      "short_reason": "<One sentence reason>",
+      "must_see": ["<Place1>","<Place2>","<Place3>"],
+      "vibe": ["<tag1>","<tag2>"],
+      "best_season": "<short season>",
+      "image_query": "<short query>"
+    }
+  ]
+}
+`.trim();
+}
+
+function takeNextCityForQuery(prefKey, list) {
+  const rec = suggestCache.get(prefKey) || { list: [], idx: 0 };
+
+  if (Array.isArray(list) && list.length) {
+    const seen = new Set();
+    rec.list = list.filter((x) => {
+      const id = (
+        x?.geocode_query ||
+        `${x?.city}, ${x?.country}` ||
+        ""
+      ).toLowerCase();
+      if (!id || seen.has(id)) return false;
+      seen.add(id);
+      return true;
+    });
+    rec.idx = 0;
+  }
+
+  if (!rec.list.length) return null;
+
+  const pick = rec.list[rec.idx % rec.list.length];
+  rec.idx = (rec.idx + 1) % rec.list.length;
+  suggestCache.set(prefKey, rec);
+  return pick;
+}
+
+function extractJSON(ai) {
+  function findText(obj) {
+    if (!obj) return null;
+    if (typeof obj === "string") return obj;
+    if (typeof obj === "object") {
+      for (const key of [
+        "output",
+        "text",
+        "response",
+        "message",
+        "content",
+        "choices",
+        "data",
+      ]) {
+        if (obj[key]) {
+          if (typeof obj[key] === "string") return obj[key];
+          if (Array.isArray(obj[key]) && obj[key].length) {
+            const first = obj[key][0];
+            if (typeof first === "string") return first;
+
+            if (first?.message?.content) return first.message.content;
+            if (first?.text) return first.text;
+            if (first?.content) return first.content;
+          }
+        }
+      }
+      for (const k of Object.keys(obj)) {
+        const v = obj[k];
+        if (typeof v === "string") return v;
+        if (typeof v === "object") {
+          const sub = findText(v);
+          if (sub) return sub;
+        }
+      }
+    }
+    return null;
+  }
+
+  let text = findText(ai) || "";
+  if (!text && ai) text = JSON.stringify(ai);
+
+  text = text
+    .replace(/```(?:json)?/gi, "")
+    .replace(/```/g, "")
+    .trim();
+  function tryParse(s) {
+    if (!s) return null;
+    try {
+      return JSON.parse(s);
+    } catch (e) {
+      let norm = s.replace(/,\s*([}\]])/g, "$1"); // trailing commas
+      if (norm.indexOf('"') === -1 && norm.indexOf("'") !== -1) {
+        norm = norm.replace(/'/g, '"');
+      }
+      try {
+        return JSON.parse(norm);
+      } catch (e2) {
+        const m = norm.match(/\{[\s\S]*\}/);
+        if (m) {
+          try {
+            return JSON.parse(m[0]);
+          } catch (e3) {
+            return null;
+          }
+        }
+        return null;
+      }
+    }
+  }
+
+  let parsed = tryParse(text);
+  if (parsed) {
+    return parsed;
+  }
+
+  if (typeof ai === "object") {
+    const keys = ["city", "country", "geocode_query", "short_reason"];
+    const hasAny = keys.some((k) => ai[k]);
+    if (hasAny) {
+      return ai;
+    }
+  }
+  if (typeof ai === "object") {
+    for (const v of Object.values(ai)) {
+      if (typeof v === "string") {
+        parsed = tryParse(v);
+        if (parsed) return parsed;
+      }
+      if (Array.isArray(v)) {
+        for (const el of v) {
+          if (typeof el === "string") {
+            parsed = tryParse(el);
+            if (parsed) return parsed;
+          }
+          if (typeof el === "object") {
+            parsed = tryParse(JSON.stringify(el));
+            if (parsed) return parsed;
+          }
+        }
+      }
+    }
+  }
+
+  console.warn("Failed to parse AI response into JSON. Raw text shown above.");
+  throw new Error();
+}
+
+function validatePick(p) {
+  const ok = (v) => typeof v === "string" && v.trim().length > 0;
+  if (!p) return false;
+  if (ok(p.geocode_query)) {
+    const parts = p.geocode_query
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (parts.length >= 2) {
+      if (!ok(p.country)) p.country = parts.slice(-1)[0];
+      if (!ok(p.city)) p.city = parts.slice(0, -1).join(", ");
+    } else if (parts.length === 1) {
+      if (!ok(p.city)) p.city = parts[0];
+    }
+  }
+
+  if (!ok(p.city)) return false;
+  if (!ok(p.country) && !ok(p.geocode_query)) return false;
+
+  if (!ok(p.geocode_query)) {
+    p.geocode_query = ok(p.country)
+      ? `${p.city.trim()}, ${p.country.trim()}`
+      : p.city.trim();
+  }
+
+  return true;
+}
+
+async function run() {
+  const q = elPref.value.trim();
+  if (!q) {
+    showErr("Please describe the kind of place you want.");
+    return;
+  }
+  showErr();
+  drawer.classList.remove("open");
+  elSlideshow.classList.remove("show");
+
+  try {
+    const aiRaw1 = await askAI(buildPrompt(q));
+    let pick = extractJSON(aiRaw1);
+    if (pick?.city && pick.city.toLowerCase().includes("osaka")) {
+      const aiRawRetry = await askAI(
+        buildPrompt(q) +
+          "\nIf previous answer was Osaka, please return a different, appropriate city for this prompt (still in the same JSON format)."
+      );
+      try {
+        const pick2 = extractJSON(aiRawRetry);
+        if (
+          pick2 &&
+          pick2.city &&
+          !pick2.city.toLowerCase().includes("osaka")
+        ) {
+          pick = pick2;
+        }
+      } catch (e) {}
+    }
+
+    if (!validatePick(pick)) {
+      const aiRaw2 = await askAI(
+        buildPrompt(q) +
+          "\nPrevious output was invalid (missing city/country/geocode_query). Return JSON again."
+      );
+      pick = extractJSON(aiRaw2);
+      if (!validatePick(pick)) {
+        console.error("AI raw first response:", aiRaw1);
+        console.error("AI raw second response:", aiRaw2);
+        throw new Error(
+          "AI output invalid — see Console for raw responses (missing geocode_query/city/country)."
+        );
+      }
+    }
+    const g = await geocodeCity(pick.geocode_query);
+  } catch (e) {
+    console.error("[AI/Geo/Weather error]", e);
+    // showErr(e.message || "Something went wrong.");
+  }
+}
+async function geocodeCity(q) {
+  const tries = [
+    `https://cse2004.com/api/geocode?address=${encodeURIComponent(q)}`,
+    `https://cse2004.com/api/geocode?q=${encodeURIComponent(q)}`,
+    `https://cse2004.com/api/geocode?text=${encodeURIComponent(q)}`,
+  ];
+  let lastErr = null;
+  for (const u of tries) {
+    try {
+      const raw = await fetchJSON(u);
+
+      try {
+        window.__lastGeocodeRaw = JSON.stringify({ url: u, raw }, null, 2);
+      } catch (e) {
+        window.__lastGeocodeRaw = String(raw);
+      }
+      const p = parseGeocode(raw);
+      if (p) return p;
+    } catch (e) {
+      lastErr = e;
+    }
+  }
+  try {
+    const nomUrl = `https://nominatim.openstreetmap.org/search?format=json&q=${encodeURIComponent(
+      q
+    )}&limit=1&addressdetails=1&accept-language=en`;
+    window.__lastGeocodeRaw = JSON.stringify(
+      { url: nomUrl, raw: null, status: "attempting_nominatim" },
+      null,
+      2
+    );
+    const nom = await fetchJSON(nomUrl);
+    try {
+      window.__lastGeocodeRaw = JSON.stringify(
+        { url: nomUrl, raw: nom },
+        null,
+        2
+      );
+    } catch (e) {
+      window.__lastGeocodeRaw = String(nom);
+    }
+    if (Array.isArray(nom) && nom.length) {
+      const first = nom[0];
+      const lat = first.lat || first.latitude;
+      const lon = first.lon || first.longitude;
+      if (lat && lon) return { lat: Number(lat), lng: Number(lon) };
+    }
+  } catch (e) {
+    console.warn("nominatim fallback failed", e);
+    try {
+      window.__lastGeocodeRaw = JSON.stringify(
+        { nominatim_error: String(e) },
+        null,
+        2
+      );
+    } catch (e2) {
+      window.__lastGeocodeRaw = String(e);
+    }
+  }
+
+  try {
+    const openMeteoUrl = `https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(
+      q
+    )}&count=1&language=en&format=json`;
+    window.__lastGeocodeRaw = JSON.stringify(
+      { url: openMeteoUrl, raw: null, status: "attempting_openmeteo" },
+      null,
+      2
+    );
+    const om = await fetchJSON(openMeteoUrl);
+    try {
+      window.__lastGeocodeRaw = JSON.stringify(
+        { url: openMeteoUrl, raw: om },
+        null,
+        2
+      );
+    } catch (e) {
+      window.__lastGeocodeRaw = String(om);
+    }
+    if (om && om.results && om.results.length) {
+      const r = om.results[0];
+      if (r.latitude != null && r.longitude != null) {
+        return { lat: Number(r.latitude), lng: Number(r.longitude) };
+      }
+    }
+  } catch (e) {
+    console.warn("open-meteo fallback failed", e);
+    try {
+      window.__lastGeocodeRaw = JSON.stringify(
+        { openmeteo_error: String(e) },
+        null,
+        2
+      );
+    } catch (e2) {
+      window.__lastGeocodeRaw = String(e);
+    }
+  }
+
+  throw lastErr || new Error("Geocoding failed");
+}
+
+function parseGeocode(raw) {
+  if (!raw) return null;
+
+  if (typeof raw === "object") {
+    if (raw.lat || raw.latitude || raw.latitudes) {
+      const lat = raw.lat ?? raw.latitude ?? raw.latitudes;
+      const lng = raw.lng ?? raw.lon ?? raw.longitude ?? raw.long;
+      if (lat != null && lng != null)
+        return { lat: Number(lat), lng: Number(lng) };
+    }
+
+    if (Array.isArray(raw) && raw.length) {
+      const first = raw[0];
+      if (first.lat || first.lon || first.latitude) {
+        return {
+          lat: Number(first.lat ?? first.latitude),
+          lng: Number(first.lon ?? first.longitude ?? first.lon),
+        };
+      }
+    }
+
+    if (raw.results && Array.isArray(raw.results) && raw.results.length) {
+      const r = raw.results[0];
+      if (
+        r.geometry &&
+        (r.geometry.lat || r.geometry.lng || r.geometry.coordinates)
+      ) {
+        const lat =
+          r.geometry.lat ??
+          (r.geometry.coordinates && r.geometry.coordinates[1]);
+        const lng =
+          r.geometry.lng ??
+          (r.geometry.coordinates && r.geometry.coordinates[0]);
+        if (lat != null && lng != null)
+          return { lat: Number(lat), lng: Number(lng) };
+      }
+      // try common fields
+      if (r.lat || r.lon) return { lat: Number(r.lat), lng: Number(r.lon) };
+    }
+
+    if (raw.data && typeof raw.data === "object") {
+      const d = raw.data;
+      if (d.lat || d.latitude)
+        return {
+          lat: Number(d.lat ?? d.latitude),
+          lng: Number(d.lng ?? d.longitude ?? d.lon),
+        };
+    }
+  }
+
+  if (typeof raw === "string") {
+    const s = raw.trim();
+    // look for two floats
+    const floats = s.match(/-?\d+\.\d+/g);
+    if (floats && floats.length >= 2) {
+      return { lat: Number(floats[0]), lng: Number(floats[1]) };
+    }
+    // try JSON parse
+    try {
+      const j = JSON.parse(s);
+      return parseGeocode(j);
+    } catch {}
+  }
+
+  return null;
+}
+async function getWeather(lat, lng) {
+  const url = `https://api.open-meteo.com/v1/forecast?latitude=${lat}&longitude=${lng}&current_weather=true&hourly=relativehumidity_2m&timezone=auto`;
+  return fetchJSON(url);
+}
+
+function summarizeWeather(w) {
+  if (!w) return { tempC: 0, humidity: 0, windKmh: 0, desc: "" };
+
+  const cw = w.current_weather || {};
+  const tempC = Math.round(Number(cw.temperature ?? 0));
+  const windKmh = Math.round(Number(cw.windspeed ?? 0));
+
+  let humidity = 0;
+  if (w.hourly?.time?.length && w.hourly?.relativehumidity_2m?.length) {
+    const times = w.hourly.time;
+    const hums = w.hourly.relativehumidity_2m;
+    const targetIso = cw.time || new Date().toISOString().slice(0, 13) + ":00";
+    let idx = times.indexOf(targetIso);
+
+    if (idx < 0) {
+      const targetMs = Date.parse(targetIso);
+      let best = 0,
+        bestDiff = Infinity;
+      for (let i = 0; i < times.length; i++) {
+        const diff = Math.abs(Date.parse(times[i]) - targetMs);
+        if (diff < bestDiff) {
+          best = i;
+          bestDiff = diff;
+        }
+      }
+      idx = best;
+    }
+
+    humidity = Math.round(Number(hums[idx] ?? 0));
+  }
+
+  const code = Number(cw.weathercode ?? -1);
+  const desc = weatherCodeToText(code);
+
+  return { tempC, humidity, windKmh, desc };
+}
+function weatherCodeToText(code) {
+  const map = {
+    0: "Clear sky",
+    1: "Mainly clear",
+    2: "Partly cloudy",
+    3: "Overcast",
+    45: "Fog",
+    48: "Depositing rime fog",
+    51: "Light drizzle",
+    53: "Moderate drizzle",
+    55: "Dense drizzle",
+    56: "Freezing drizzle",
+    57: "Freezing drizzle",
+    61: "Slight rain",
+    63: "Moderate rain",
+    65: "Heavy rain",
+    66: "Freezing rain",
+    67: "Freezing rain",
+    71: "Slight snow",
+    73: "Moderate snow",
+    75: "Heavy snow",
+    77: "Snow grains",
+    80: "Rain showers",
+    81: "Rain showers",
+    82: "Violent rain showers",
+    85: "Snow showers",
+    86: "Snow showers",
+    95: "Thunderstorm",
+    96: "Thunderstorm with hail",
+    99: "Thunderstorm with hail",
+  };
+  return map[code] || "";
+}
+
+/* ========= Distance (user geolocation + Haversine) ========= */
+let userLoc = null;
+if (navigator.geolocation) {
+  navigator.geolocation.getCurrentPosition(
+    (pos) => {
+      userLoc = { lat: pos.coords.latitude, lng: pos.coords.longitude };
+    },
+    () => {
+      userLoc = null;
+    },
+    { enableHighAccuracy: true, timeout: 5000 }
+  );
+}
+function haversine(lat1, lon1, lat2, lon2) {
+  const R = 6371,
+    toRad = (d) => (d * Math.PI) / 180;
+  const dLat = toRad(lat2 - lat1),
+    dLon = toRad(lon2 - lon1);
+  const a =
+    Math.sin(dLat / 2) ** 2 +
+    Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLon / 2) ** 2;
+  return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a)); // km
+}
+
+/* ========= Slideshow (Unsplash Source + Wikimedia fallback) ========= */
+let slideTimer = null;
+let slideImgs = [];
+let slideIdx = 0;
+
+function buildUnsplashSet(query, count = 6) {
+  const base = `https://source.unsplash.com/1600x900/?${encodeURIComponent(
+    query
+  )}`;
+  const arr = [];
+  for (let i = 0; i < count; i++) arr.push(`${base}&sig=${Date.now() + i}`); // cache-bust
+  return arr;
+}
+async function wikimediaImages(query, count = 6) {
+  const url = `https://commons.wikimedia.org/w/api.php?action=query&generator=search&gsrsearch=${encodeURIComponent(
+    query
+  )}&gsrlimit=${count}&prop=imageinfo&iiprop=url&iiend=original&format=json&origin=*`;
+  try {
+    const j = await fetchJSON(url);
+    const pages = j?.query?.pages || {};
+    return Object.values(pages)
+      .map((p) => p.imageinfo?.[0]?.url)
+      .filter(Boolean);
+  } catch {
+    return [];
+  }
+}
+async function startSlideshow(query) {
+  // try Unsplash first, fallback to Wikimedia if needed
+  slideImgs = buildUnsplashSet(query, 8);
+  if (!slideImgs.length) {
+    slideImgs = await wikimediaImages(query + " skyline", 8);
+  }
+  if (!slideImgs.length) return; // nothing to show
+
+  // immediate set + loop
+  slideIdx = 0;
+  setSlide(slideImgs[0]);
+  clearInterval(slideTimer);
+  slideTimer = setInterval(() => {
+    slideIdx = (slideIdx + 1) % slideImgs.length;
+    setSlide(slideImgs[slideIdx]);
+  }, 5000);
+}
+function setSlide(url) {
+  const img = new Image();
+  img.onload = () => {
+    elSlideshow.style.backgroundImage = `url("${url}")`;
+    elSlideshow.classList.add("show");
+  };
+  img.onerror = () => {}; // ignore
+  img.src = url;
+}
+
+// async function run() {
+//   const q = elPref.value.trim();
+//   if (!q) {
+//     showErr("Please describe the kind of place you want.");
+//     return;
+//   }
+//   showErr();
+//   drawer.classList.remove("open");
+//   elSlideshow.classList.remove("show");
+
+//   const key = normKey(q);
+
+//   try {
+//     let pick = takeNextCityForQuery(key, null);
+
+//     if (!pick) {
+//       const aiRaw = await askAI(buildPrompt(q));
+//       const parsed = extractJSON(aiRaw);
+
+//       let list = [];
+//       if (parsed?.cities && Array.isArray(parsed.cities)) {
+//         list = parsed.cities;
+//       } else if (parsed && typeof parsed === "object") {
+//         list = [parsed];
+//       }
+
+//       list = list.filter(validatePick);
+
+//       if (!list.length) {
+//         throw new Error("AI returned no valid cities.");
+//       }
+
+//       pick = takeNextCityForQuery(key, list);
+//     }
+
+//     showResult(pick.city || pick.geocode_query || "(no city returned)");
+
+//     const g = await geocodeCity(pick.geocode_query);
+
+//     const w = await getWeather(g.lat, g.lng);
+//     const wx = summarizeWeather(w);
+
+//     document.getElementById("weatherNow").textContent = wx.desc || "—";
+//     document.getElementById("tempNow").textContent = `${wx.tempC}°C`;
+//     document.getElementById("humidityNow").textContent = `${wx.humidity}%`;
+//     document.getElementById("windNow").textContent = `${wx.windKmh} km/h`;
+
+//     document.getElementById("bestSeason").textContent = pick.best_season || "—";
+//     document.getElementById("vibe").textContent =
+//       (pick.vibe || []).join(" • ") || "—";
+
+//     map.flyTo([g.lat, g.lng], 10, { duration: 1.2 });
+//     if (cityMarker) cityMarker.remove();
+//     cityMarker = L.marker([g.lat, g.lng])
+//       .addTo(map)
+//       .bindPopup(pick.geocode_query)
+//       .openPopup();
+
+//     await startSlideshow(pick.image_query || `${pick.city} skyline`);
+
+//     cityTitle.textContent = `${pick.city}, ${pick.country}`;
+//     sights.innerHTML =
+//       (pick.must_see || []).map((s) => `<li>${s}</li>`).join("") ||
+//       "<li>—</li>";
+
+//     if (userLoc) {
+//       const km = haversine(userLoc.lat, userLoc.lng, g.lat, g.lng);
+//       distance.textContent = `${km.toFixed(0)} km from your location`;
+//     } else {
+//       distance.textContent = "Location permission not granted";
+//     }
+
+//     drawer.classList.add("open");
+//   } catch (e) {
+//     console.error("[AI/Geo/Weather error]", e);
+//     showErr(e.message || "Something went wrong.");
+//   }
+// }
+
+async function run() {
+  const q = elPref.value.trim();
+  if (!q) {
+    showErr("Please describe the kind of place you want.");
+    return;
+  }
+
+  // UI reset
+  showErr();
+  drawer.classList.remove("open");
+  elSlideshow.classList.remove("show");
+
+  const key = normKey(q);
+
+  try {
+    // 1) 从缓存里取“已给过的城市”，作为这次要排除的清单
+    const prev = suggestCache.get(key);
+    const exclude = prev?.list
+      ? prev.list
+          .map((x) =>
+            (x?.geocode_query || `${x?.city}, ${x?.country}` || "").trim()
+          )
+          .filter(Boolean)
+      : [];
+
+    // 2) 向 AI 要一批城市（传入 exclude，要求多样性）
+    let parsed;
+    try {
+      const aiRaw = await askAI(buildPrompt(q, exclude));
+      parsed = extractJSON(aiRaw);
+    } catch (_) {
+      // 简化重试：仍让 AI 选，但用更短的提示词
+      const simplePrompt = `
+Return ONLY this JSON (no prose, no code fences):
+{
+  "cities": [
+    {
+      "city": "<City name in English>",
+      "country": "<Country in English>",
+      "geocode_query": "<City, Country>",
+      "short_reason": "<One sentence reason>",
+      "must_see": ["<Place1>","<Place2>","<Place3>"],
+      "vibe": ["<tag1>","<tag2>"],
+      "best_season": "<short season>",
+      "image_query": "<short query>"
+    }
+  ]
+}
+Rules:
+- If the input contains a country/region/city, pick inside that geography; if it’s a single city, return only that city.
+- Use ENGLISH names and exact "City, Country" for geocode_query.
+- Avoid these cities: ${JSON.stringify(exclude)}
+The city(ies) must satisfy: "${q}".
+`.trim();
+      const aiRaw2 = await askAI(simplePrompt);
+      parsed = extractJSON(aiRaw2);
+    }
+
+    // 3) 取出 cities 列表并校验
+    let list = [];
+    if (parsed?.cities && Array.isArray(parsed.cities)) {
+      list = parsed.cities;
+    } else if (parsed && typeof parsed === "object") {
+      list = [parsed];
+    }
+    list = list.filter(validatePick);
+    if (!list.length) throw new Error("AI returned no valid cities.");
+
+    // 4) 写入缓存并轮换拿到“下一座城市”
+    let pick = takeNextCityForQuery(key, list);
+    if (!pick) throw new Error("Could not select a city from the AI response.");
+
+    // 5) 轻提示
+    try {
+      showResult(pick.city || pick.geocode_query || "(no city returned)");
+    } catch {}
+
+    // 6) 地理编码 → 天气
+    const g = await geocodeCity(pick.geocode_query);
+    const w = await getWeather(g.lat, g.lng);
+    const wx = summarizeWeather(w);
+
+    // 7) DOM 注入
+    document.getElementById("weatherNow").textContent = wx.desc || "—";
+    document.getElementById("tempNow").textContent = `${wx.tempC}°C`;
+    document.getElementById("humidityNow").textContent = `${wx.humidity}%`;
+    document.getElementById("windNow").textContent = `${wx.windKmh} km/h`;
+
+    document.getElementById("bestSeason").textContent = pick.best_season || "—";
+    document.getElementById("vibe").textContent =
+      (pick.vibe || []).join(" • ") || "—";
+
+    // 8) 地图与标记
+    map.flyTo([g.lat, g.lng], 10, { duration: 1.2 });
+    if (cityMarker) cityMarker.remove();
+    cityMarker = L.marker([g.lat, g.lng])
+      .addTo(map)
+      .bindPopup(pick.geocode_query)
+      .openPopup();
+
+    // 9) 幻灯片
+    await startSlideshow(pick.image_query || `${pick.city} skyline`);
+
+    // 10) 标题与景点
+    cityTitle.textContent = `${pick.city}, ${pick.country}`;
+    sights.innerHTML =
+      (pick.must_see || []).map((s) => `<li>${s}</li>`).join("") ||
+      "<li>—</li>";
+
+    // 11) 距离
+    if (userLoc) {
+      const km = haversine(userLoc.lat, userLoc.lng, g.lat, g.lng);
+      distance.textContent = `${km.toFixed(0)} km from your location`;
+    } else {
+      distance.textContent = "Location permission not granted";
+    }
+
+    drawer.classList.add("open");
+  } catch (e) {
+    console.error("[AI/Geo/Weather error]", e);
+    showErr(e.message || "Something went wrong.");
+  }
+}
+
+function showErr(msg) {
+  if (!msg) {
+    elErr.hidden = true;
+    elErr.textContent = "";
+    return;
+  }
+  elErr.hidden = false;
+  elErr.textContent = msg;
+}
+
+// lightweight result indicator: shows a small banner with the provided text
+function showResult(text, timeout = 3500) {
+  let el = document.getElementById("__result_banner");
+  if (!el) {
+    el = document.createElement("div");
+    el.id = "__result_banner";
+    el.style.position = "fixed";
+    el.style.top = "20px";
+    el.style.left = "50%";
+    el.style.transform = "translateX(-50%)";
+    el.style.padding = "10px 14px";
+    el.style.background = "rgba(0,0,0,0.7)";
+    el.style.color = "#fff";
+    el.style.borderRadius = "8px";
+    el.style.zIndex = 2000;
+    document.body.appendChild(el);
+  }
+  el.textContent = text;
+  el.style.display = "block";
+  clearTimeout(el.__t);
+  el.__t = setTimeout(() => (el.style.display = "none"), timeout);
+}

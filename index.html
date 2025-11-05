@@ -1,0 +1,109 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Take Me Somewhere</title>
+
+    <link
+      rel="stylesheet"
+      href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
+      integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY="
+      crossorigin=""
+    />
+    <link href="styles.css" rel="stylesheet" />
+  </head>
+  <body>
+    <div id="slideshow" aria-hidden="true"></div>
+    <div id="map"></div>
+
+    <div class="search-bar">
+      <div class="search-inner">
+        <input
+          id="pref"
+          type="text"
+          placeholder="Take me somewhere… (warm, romantic, green, exotic…)"
+        />
+        <button id="go">Explore</button>
+      </div>
+      <div id="err" class="err" hidden></div>
+    </div>
+
+    <button id="drawerToggle" class="drawer-toggle" title="City info">
+      City info ▸
+    </button>
+
+    <aside id="drawer" class="drawer" aria-label="City information panel">
+      <div class="drawer-head">
+        <h2 id="cityTitle">—</h2>
+        <button id="closeDrawer" class="close">✕</button>
+      </div>
+
+      <section class="info">
+        <div class="info-list">
+          <div class="info-item">
+            <div class="info-left">
+              <span class="info-ico">🌤️</span
+              ><span class="info-label">Weather</span>
+            </div>
+            <div class="info-val" id="weatherNow">—</div>
+          </div>
+          <div class="info-item">
+            <div class="info-left">
+              <span class="info-ico">🌡️</span
+              ><span class="info-label">Temperature</span>
+            </div>
+            <div class="info-val" id="tempNow">—</div>
+          </div>
+          <div class="info-item">
+            <div class="info-left">
+              <span class="info-ico">💧</span
+              ><span class="info-label">Humidity</span>
+            </div>
+            <div class="info-val" id="humidityNow">—</div>
+          </div>
+          <div class="info-item">
+            <div class="info-left">
+              <span class="info-ico">💨</span
+              ><span class="info-label">Wind</span>
+            </div>
+            <div class="info-val" id="windNow">—</div>
+          </div>
+          <div class="info-item">
+            <div class="info-left">
+              <span class="info-ico">🧭</span
+              ><span class="info-label">Distance</span>
+            </div>
+            <div class="info-val" id="distance">—</div>
+          </div>
+          <div class="info-item">
+            <div class="info-left">
+              <span class="info-ico">🗓️</span
+              ><span class="info-label">Best Season</span>
+            </div>
+            <div class="info-val" id="bestSeason">—</div>
+          </div>
+          <div class="info-item">
+            <div class="info-left">
+              <span class="info-ico">🎭</span
+              ><span class="info-label">Vibe</span>
+            </div>
+            <div class="info-val" id="vibe">—</div>
+          </div>
+        </div>
+      </section>
+
+      <section class="top">
+        <h3>📸 Top Sights</h3>
+        <ul id="sights"></ul>
+      </section>
+    </aside>
+
+    <script
+      src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"
+      integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo="
+      crossorigin=""
+    ></script>
+    <script src="script.js"></script>
+  </body>
+</html>
