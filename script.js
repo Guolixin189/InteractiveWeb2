@@ -1,15 +1,31 @@
 let map = L.map("map", {
   worldCopyJump: true,
-  minZoom: 1.5,
+  minZoom: 2,
   zoomControl: true,
-}).setView([20, 0], 2);
+}).setView([22, 8], 2.4);
 
-L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
-  maxZoom: 19,
-  attribution: "&copy; OpenStreetMap",
-}).addTo(map);
+/* 干净现代的底图，让世界地图本身成为主角 */
+L.tileLayer(
+  "https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png",
+  {
+    maxZoom: 19,
+    attribution:
+      '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> &copy; <a href="https://carto.com/attributions">CARTO</a>',
+  },
+).addTo(map);
 
 let cityMarker = null;
+
+/* 脉冲标记：比默认图钉更醒目 */
+function makePulseMarker(lat, lng) {
+  const icon = L.divIcon({
+    className: "",
+    html: '<div class="pulse-marker"><div class="ring"></div><div class="dot"></div></div>',
+    iconSize: [22, 22],
+    iconAnchor: [11, 11],
+  });
+  return L.marker([lat, lng], { icon });
+}
 
 async function fetchJSON(url, opts = {}) {
   try {
@@ -23,7 +39,7 @@ async function fetchJSON(url, opts = {}) {
         console.warn(
           "Expected JSON but parse failed for:",
           url,
-          text.slice(0, 300)
+          text.slice(0, 300),
         );
         throw new Error("Invalid JSON from " + url);
       }
@@ -39,7 +55,6 @@ async function fetchJSON(url, opts = {}) {
   }
 }
 
-const elSlideshow = document.getElementById("slideshow");
 const elPref = document.getElementById("pref");
 const elGo = document.getElementById("go");
 const elErr = document.getElementById("err");
@@ -63,59 +78,73 @@ function normKey(s) {
 drawerToggle.onclick = () => drawer.classList.toggle("open");
 closeDrawer.onclick = () => drawer.classList.remove("open");
 
+/* ========= Settings panel (API key) ========= */
+const settingsPanel = document.getElementById("settings");
+const settingsToggle = document.getElementById("settingsToggle");
+const apiKeyInput = document.getElementById("apiKeyInput");
+apiKeyInput.value = getApiKey();
+settingsToggle.onclick = () => {
+  settingsPanel.hidden = !settingsPanel.hidden;
+};
+document.getElementById("saveApiKey").onclick = () => {
+  localStorage.setItem("tms_api_key", apiKeyInput.value.trim());
+  settingsPanel.hidden = true;
+  showResult("API Key 已保存 ✓");
+};
+
 elPref.addEventListener("keydown", (e) => {
   if (e.key === "Enter") run();
 });
 elGo.addEventListener("click", run);
+document.querySelectorAll(".chip").forEach((c) => {
+  c.addEventListener("click", () => {
+    elPref.value = c.dataset.q || "";
+    run();
+  });
+});
+/* ========= AI 推荐（OpenRouter，免费模型）========
+   去 https://openrouter.ai/keys 注册并创建 Key，粘贴到页面左上角 ⚙️ 设置里。
+   免费模型以 ":free" 结尾，不消耗额度；想换模型改下面这一行即可。 */
+const OPENROUTER_MODEL = "meta-llama/llama-3.3-70b-instruct:free";
+
+/* ========= API key（用户在页面 ⚙️ 设置中填写，保存在本地浏览器） ========= */
+function getApiKey() {
+  return (localStorage.getItem("tms_api_key") || "").trim();
+}
+
 async function askAI(prompt) {
-  const res = await fetch("https://cse2004.com/api/openai/responses", {
+  const key = getApiKey();
+  if (!key) {
+    throw new Error("NO_KEY");
+  }
+  const res = await fetch("https://openrouter.ai/api/v1/chat/completions", {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
-      Authorization: "Bearer mtddadfge20b",
+      Authorization: "Bearer " + key,
+      "HTTP-Referer": location.origin,
+      "X-Title": "Take Me Somewhere",
     },
-    body: JSON.stringify({ input: prompt }),
+    body: JSON.stringify({
+      model: OPENROUTER_MODEL,
+      messages: [{ role: "user", content: prompt }],
+    }),
   });
-  return res.json();
+  let data = null;
+  try {
+    data = await res.json();
+  } catch (e) {
+    throw new Error("AI 服务返回异常，请稍后重试。");
+  }
+  if (!res.ok) {
+    const msg = data?.error?.message || "HTTP " + res.status;
+    throw new Error("AI 请求失败（" + msg + "）");
+  }
+  return data;
 }
-// function buildPrompt(userPref) {
-//   return `
-// You are a travel recommender. Output ONLY valid JSON. No prose, no code fences.
-
-// User input:
-// "${userPref}"
-
-// Rules:
-// - If the input mentions a COUNTRY or REGION (e.g., "somewhere in China", "in Northern Italy"), return 6–8 UNIQUE cities **within that country/region**.
-// - If the input already looks like a specific place (e.g., "Qinzhou, Guangxi, China"), return that exact place (and include it in the list as a single city).
-// - Otherwise (abstract preferences like "warm romantic beach"), return 6–8 UNIQUE cities that match.
-
-// Return ONLY this JSON (no extra keys):
-// {
-//   "cities": [
-//     {
-//       "city": "<City name in English>",
-//       "country": "<Country in English>",
-//       "geocode_query": "<City, Country>",
-//       "short_reason": "<One sentence reason>",
-//       "must_see": ["<Place1>","<Place2>","<Place3>"],
-//       "vibe": ["<tag1>","<tag2>"],
-//       "best_season": "<short season>",
-//       "image_query": "<short query>"
-//     }
-//   ]
-// }
-
-// Constraints:
-// - English only.
-// - "geocode_query" MUST be exactly "City, Country".
-// - 6–8 cities, all unique. Do NOT include Osaka unless it’s truly appropriate.
-// - Output JSON only.
-// `.trim();
-// }
 
 function buildPrompt(userPref, exclude = []) {
-  // 浏览器侧无法调采样温度，这里用随机盐值 + 排除清单来制造“每次不同”
+  // 浏览器侧无法调采样温度，这里用随机盐值 + 排除清单来制造"每次不同"
   const salt = Math.random().toString(36).slice(2, 8);
 
   return `
@@ -312,56 +341,6 @@ function validatePick(p) {
   return true;
 }
 
-async function run() {
-  const q = elPref.value.trim();
-  if (!q) {
-    showErr("Please describe the kind of place you want.");
-    return;
-  }
-  showErr();
-  drawer.classList.remove("open");
-  elSlideshow.classList.remove("show");
-
-  try {
-    const aiRaw1 = await askAI(buildPrompt(q));
-    let pick = extractJSON(aiRaw1);
-    if (pick?.city && pick.city.toLowerCase().includes("osaka")) {
-      const aiRawRetry = await askAI(
-        buildPrompt(q) +
-          "\nIf previous answer was Osaka, please return a different, appropriate city for this prompt (still in the same JSON format)."
-      );
-      try {
-        const pick2 = extractJSON(aiRawRetry);
-        if (
-          pick2 &&
-          pick2.city &&
-          !pick2.city.toLowerCase().includes("osaka")
-        ) {
-          pick = pick2;
-        }
-      } catch (e) {}
-    }
-
-    if (!validatePick(pick)) {
-      const aiRaw2 = await askAI(
-        buildPrompt(q) +
-          "\nPrevious output was invalid (missing city/country/geocode_query). Return JSON again."
-      );
-      pick = extractJSON(aiRaw2);
-      if (!validatePick(pick)) {
-        console.error("AI raw first response:", aiRaw1);
-        console.error("AI raw second response:", aiRaw2);
-        throw new Error(
-          "AI output invalid — see Console for raw responses (missing geocode_query/city/country)."
-        );
-      }
-    }
-    const g = await geocodeCity(pick.geocode_query);
-  } catch (e) {
-    console.error("[AI/Geo/Weather error]", e);
-    // showErr(e.message || "Something went wrong.");
-  }
-}
 async function geocodeCity(q) {
   const tries = [
     `https://cse2004.com/api/geocode?address=${encodeURIComponent(q)}`,
@@ -386,19 +365,19 @@ async function geocodeCity(q) {
   }
   try {
     const nomUrl = `https://nominatim.openstreetmap.org/search?format=json&q=${encodeURIComponent(
-      q
+      q,
     )}&limit=1&addressdetails=1&accept-language=en`;
     window.__lastGeocodeRaw = JSON.stringify(
       { url: nomUrl, raw: null, status: "attempting_nominatim" },
       null,
-      2
+      2,
     );
     const nom = await fetchJSON(nomUrl);
     try {
       window.__lastGeocodeRaw = JSON.stringify(
         { url: nomUrl, raw: nom },
         null,
-        2
+        2,
       );
     } catch (e) {
       window.__lastGeocodeRaw = String(nom);
@@ -415,7 +394,7 @@ async function geocodeCity(q) {
       window.__lastGeocodeRaw = JSON.stringify(
         { nominatim_error: String(e) },
         null,
-        2
+        2,
       );
     } catch (e2) {
       window.__lastGeocodeRaw = String(e);
@@ -424,19 +403,19 @@ async function geocodeCity(q) {
 
   try {
     const openMeteoUrl = `https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(
-      q
+      q,
     )}&count=1&language=en&format=json`;
     window.__lastGeocodeRaw = JSON.stringify(
       { url: openMeteoUrl, raw: null, status: "attempting_openmeteo" },
       null,
-      2
+      2,
     );
     const om = await fetchJSON(openMeteoUrl);
     try {
       window.__lastGeocodeRaw = JSON.stringify(
         { url: openMeteoUrl, raw: om },
         null,
-        2
+        2,
       );
     } catch (e) {
       window.__lastGeocodeRaw = String(om);
@@ -453,7 +432,7 @@ async function geocodeCity(q) {
       window.__lastGeocodeRaw = JSON.stringify(
         { openmeteo_error: String(e) },
         null,
-        2
+        2,
       );
     } catch (e2) {
       window.__lastGeocodeRaw = String(e);
@@ -614,7 +593,7 @@ if (navigator.geolocation) {
     () => {
       userLoc = null;
     },
-    { enableHighAccuracy: true, timeout: 5000 }
+    { enableHighAccuracy: true, timeout: 5000 },
   );
 }
 function haversine(lat1, lon1, lat2, lon2) {
@@ -628,222 +607,159 @@ function haversine(lat1, lon1, lat2, lon2) {
   return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a)); // km
 }
 
-/* ========= Slideshow (Unsplash Source + Wikimedia fallback) ========= */
-let slideTimer = null;
-let slideImgs = [];
-let slideIdx = 0;
+/* ========= 抽屉照片轮播（Wikimedia Commons，不再盖住地图） ========= */
+let photoImgs = [];
+let photoIdx = 0;
+const photoWrap = document.getElementById("photoWrap");
+const photoImg = document.getElementById("photoImg");
+const photoCount = document.getElementById("photoCount");
 
-function buildUnsplashSet(query, count = 6) {
-  const base = `https://source.unsplash.com/1600x900/?${encodeURIComponent(
-    query
-  )}`;
-  const arr = [];
-  for (let i = 0; i < count; i++) arr.push(`${base}&sig=${Date.now() + i}`); // cache-bust
-  return arr;
-}
 async function wikimediaImages(query, count = 6) {
   const url = `https://commons.wikimedia.org/w/api.php?action=query&generator=search&gsrsearch=${encodeURIComponent(
-    query
-  )}&gsrlimit=${count}&prop=imageinfo&iiprop=url&iiend=original&format=json&origin=*`;
+    query,
+  )}&gsrnamespace=6&gsrlimit=${count}&prop=imageinfo&iiprop=url&iiurlwidth=1600&format=json&origin=*`;
   try {
     const j = await fetchJSON(url);
     const pages = j?.query?.pages || {};
     return Object.values(pages)
-      .map((p) => p.imageinfo?.[0]?.url)
+      .map((p) => p.imageinfo?.[0]?.thumburl || p.imageinfo?.[0]?.url)
       .filter(Boolean);
   } catch {
     return [];
   }
 }
-async function startSlideshow(query) {
-  // try Unsplash first, fallback to Wikimedia if needed
-  slideImgs = buildUnsplashSet(query, 8);
-  if (!slideImgs.length) {
-    slideImgs = await wikimediaImages(query + " skyline", 8);
+function showPhoto(i) {
+  if (!photoImgs.length) return;
+  photoIdx = (i + photoImgs.length) % photoImgs.length;
+  photoImg.src = photoImgs[photoIdx];
+  photoCount.textContent = `${photoIdx + 1} / ${photoImgs.length}`;
+}
+async function renderPhotos(query) {
+  photoImgs = await wikimediaImages(query + " skyline", 8);
+  if (!photoImgs.length) {
+    photoWrap.hidden = true;
+    return;
   }
-  if (!slideImgs.length) return; // nothing to show
-
-  // immediate set + loop
-  slideIdx = 0;
-  setSlide(slideImgs[0]);
-  clearInterval(slideTimer);
-  slideTimer = setInterval(() => {
-    slideIdx = (slideIdx + 1) % slideImgs.length;
-    setSlide(slideImgs[slideIdx]);
-  }, 5000);
+  photoWrap.hidden = false;
+  showPhoto(0);
 }
-function setSlide(url) {
-  const img = new Image();
-  img.onload = () => {
-    elSlideshow.style.backgroundImage = `url("${url}")`;
-    elSlideshow.classList.add("show");
+document.getElementById("photoPrev").onclick = () => showPhoto(photoIdx - 1);
+document.getElementById("photoNext").onclick = () => showPhoto(photoIdx + 1);
+
+/* 输入像城市名？先用 Open-Meteo 直接解析，直达那里 */
+async function tryDirectCity(q) {
+  if (!q || q.length > 48) return null;
+  try {
+    const url = `https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(
+      q,
+    )}&count=1&language=en&format=json`;
+    const j = await fetchJSON(url);
+    const r = j?.results?.[0];
+    if (!r || r.latitude == null || r.longitude == null) return null;
+    return {
+      name: r.name,
+      country: r.country || "",
+      lat: Number(r.latitude),
+      lng: Number(r.longitude),
+    };
+  } catch {
+    return null;
+  }
+}
+
+/* 直接命中的城市：如果本地库里有它，就补上景点/季节/氛围信息 */
+function buildDirectPick(d) {
+  const local =
+    typeof findCityByName === "function" ? findCityByName(d.name) : null;
+  const country = d.country || local?.country || "";
+  return {
+    city: d.name,
+    country,
+    geocode_query: country ? `${d.name}, ${country}` : d.name,
+    short_reason: local?.short_reason || "",
+    must_see: local?.must_see || [],
+    vibe: local?.vibe || [],
+    best_season: local?.best_season || "—",
+    image_query: d.name,
+    _latlng: { lat: d.lat, lng: d.lng },
   };
-  img.onerror = () => {}; // ignore
-  img.src = url;
 }
-
-// async function run() {
-//   const q = elPref.value.trim();
-//   if (!q) {
-//     showErr("Please describe the kind of place you want.");
-//     return;
-//   }
-//   showErr();
-//   drawer.classList.remove("open");
-//   elSlideshow.classList.remove("show");
-
-//   const key = normKey(q);
-
-//   try {
-//     let pick = takeNextCityForQuery(key, null);
-
-//     if (!pick) {
-//       const aiRaw = await askAI(buildPrompt(q));
-//       const parsed = extractJSON(aiRaw);
-
-//       let list = [];
-//       if (parsed?.cities && Array.isArray(parsed.cities)) {
-//         list = parsed.cities;
-//       } else if (parsed && typeof parsed === "object") {
-//         list = [parsed];
-//       }
-
-//       list = list.filter(validatePick);
-
-//       if (!list.length) {
-//         throw new Error("AI returned no valid cities.");
-//       }
-
-//       pick = takeNextCityForQuery(key, list);
-//     }
-
-//     showResult(pick.city || pick.geocode_query || "(no city returned)");
-
-//     const g = await geocodeCity(pick.geocode_query);
-
-//     const w = await getWeather(g.lat, g.lng);
-//     const wx = summarizeWeather(w);
-
-//     document.getElementById("weatherNow").textContent = wx.desc || "—";
-//     document.getElementById("tempNow").textContent = `${wx.tempC}°C`;
-//     document.getElementById("humidityNow").textContent = `${wx.humidity}%`;
-//     document.getElementById("windNow").textContent = `${wx.windKmh} km/h`;
-
-//     document.getElementById("bestSeason").textContent = pick.best_season || "—";
-//     document.getElementById("vibe").textContent =
-//       (pick.vibe || []).join(" • ") || "—";
-
-//     map.flyTo([g.lat, g.lng], 10, { duration: 1.2 });
-//     if (cityMarker) cityMarker.remove();
-//     cityMarker = L.marker([g.lat, g.lng])
-//       .addTo(map)
-//       .bindPopup(pick.geocode_query)
-//       .openPopup();
-
-//     await startSlideshow(pick.image_query || `${pick.city} skyline`);
-
-//     cityTitle.textContent = `${pick.city}, ${pick.country}`;
-//     sights.innerHTML =
-//       (pick.must_see || []).map((s) => `<li>${s}</li>`).join("") ||
-//       "<li>—</li>";
-
-//     if (userLoc) {
-//       const km = haversine(userLoc.lat, userLoc.lng, g.lat, g.lng);
-//       distance.textContent = `${km.toFixed(0)} km from your location`;
-//     } else {
-//       distance.textContent = "Location permission not granted";
-//     }
-
-//     drawer.classList.add("open");
-//   } catch (e) {
-//     console.error("[AI/Geo/Weather error]", e);
-//     showErr(e.message || "Something went wrong.");
-//   }
-// }
 
 async function run() {
   const q = elPref.value.trim();
   if (!q) {
-    showErr("Please describe the kind of place you want.");
+    showErr("输入一个城市名，或描述一种你想要的感觉。");
     return;
   }
 
   // UI reset
   showErr();
   drawer.classList.remove("open");
-  elSlideshow.classList.remove("show");
-
-  const key = normKey(q);
 
   try {
-    // 1) 从缓存里取“已给过的城市”，作为这次要排除的清单
-    const prev = suggestCache.get(key);
-    const exclude = prev?.list
-      ? prev.list
-          .map((x) =>
-            (x?.geocode_query || `${x?.city}, ${x?.country}` || "").trim()
-          )
-          .filter(Boolean)
-      : [];
+    let pick = null;
+    let offline = false;
 
-    // 2) 向 AI 要一批城市（传入 exclude，要求多样性）
-    let parsed;
+    const direct = await tryDirectCity(q);
+    if (direct) {
+      pick = buildDirectPick(direct);
+    } else if (typeof findCityByAlias === "function" && findCityByAlias(q)) {
+      pick = findCityByAlias(q);
+      offline = true;
+    } else {
+      const key = normKey(q);
+      const prev = suggestCache.get(key);
+      const exclude = prev?.list
+        ? prev.list
+            .map((x) =>
+              (x?.geocode_query || `${x?.city}, ${x?.country}` || "").trim(),
+            )
+            .filter(Boolean)
+        : [];
+
+      let list = [];
+      if (getApiKey()) {
+        try {
+          const aiRaw = await askAI(buildPrompt(q, exclude));
+          const parsed = extractJSON(aiRaw);
+          if (parsed?.cities && Array.isArray(parsed.cities)) {
+            list = parsed.cities;
+          } else if (parsed && typeof parsed === "object") {
+            list = [parsed];
+          }
+          list = list.filter(validatePick);
+        } catch (e) {
+          console.warn("AI 推荐失败，切换本地离线推荐：", e);
+        }
+      }
+      if (!list.length) {
+        offline = true;
+        list = localRecommend(q, exclude).filter(validatePick);
+      }
+      if (!list.length) {
+        throw new Error("没有匹配到城市，换个关键词试试吧。");
+      }
+      pick = takeNextCityForQuery(key, list);
+    }
+
+    if (!pick || !validatePick(pick)) {
+      throw new Error("没有匹配到城市，换个关键词试试吧。");
+    }
+
+    // 轻提示（离线模式会标注出来）
     try {
-      const aiRaw = await askAI(buildPrompt(q, exclude));
-      parsed = extractJSON(aiRaw);
-    } catch (_) {
-      // 简化重试：仍让 AI 选，但用更短的提示词
-      const simplePrompt = `
-Return ONLY this JSON (no prose, no code fences):
-{
-  "cities": [
-    {
-      "city": "<City name in English>",
-      "country": "<Country in English>",
-      "geocode_query": "<City, Country>",
-      "short_reason": "<One sentence reason>",
-      "must_see": ["<Place1>","<Place2>","<Place3>"],
-      "vibe": ["<tag1>","<tag2>"],
-      "best_season": "<short season>",
-      "image_query": "<short query>"
-    }
-  ]
-}
-Rules:
-- If the input contains a country/region/city, pick inside that geography; if it’s a single city, return only that city.
-- Use ENGLISH names and exact "City, Country" for geocode_query.
-- Avoid these cities: ${JSON.stringify(exclude)}
-The city(ies) must satisfy: "${q}".
-`.trim();
-      const aiRaw2 = await askAI(simplePrompt);
-      parsed = extractJSON(aiRaw2);
-    }
-
-    // 3) 取出 cities 列表并校验
-    let list = [];
-    if (parsed?.cities && Array.isArray(parsed.cities)) {
-      list = parsed.cities;
-    } else if (parsed && typeof parsed === "object") {
-      list = [parsed];
-    }
-    list = list.filter(validatePick);
-    if (!list.length) throw new Error("AI returned no valid cities.");
-
-    // 4) 写入缓存并轮换拿到“下一座城市”
-    let pick = takeNextCityForQuery(key, list);
-    if (!pick) throw new Error("Could not select a city from the AI response.");
-
-    // 5) 轻提示
-    try {
-      showResult(pick.city || pick.geocode_query || "(no city returned)");
+      showResult(
+        (offline ? "（离线推荐）" : "") +
+          (pick.city || pick.geocode_query || "(no city returned)"),
+      );
     } catch {}
 
-    // 6) 地理编码 → 天气
-    const g = await geocodeCity(pick.geocode_query);
+    // 地理编码（直接命中的城市已自带坐标）
+    const g = pick._latlng || (await geocodeCity(pick.geocode_query));
     const w = await getWeather(g.lat, g.lng);
     const wx = summarizeWeather(w);
 
-    // 7) DOM 注入
+    // DOM 注入
     document.getElementById("weatherNow").textContent = wx.desc || "—";
     document.getElementById("tempNow").textContent = `${wx.tempC}°C`;
     document.getElementById("humidityNow").textContent = `${wx.humidity}%`;
@@ -853,30 +769,34 @@ The city(ies) must satisfy: "${q}".
     document.getElementById("vibe").textContent =
       (pick.vibe || []).join(" • ") || "—";
 
-    // 8) 地图与标记
-    map.flyTo([g.lat, g.lng], 10, { duration: 1.2 });
+    // 地图：飞过去 + 脉冲标记
+    map.flyTo([g.lat, g.lng], 11, { duration: 2.2 });
     if (cityMarker) cityMarker.remove();
-    cityMarker = L.marker([g.lat, g.lng])
+    cityMarker = makePulseMarker(g.lat, g.lng)
       .addTo(map)
-      .bindPopup(pick.geocode_query)
+      .bindPopup(
+        `<b>${pick.city}</b>${pick.country ? ", " + pick.country : ""}`,
+      )
       .openPopup();
 
-    // 9) 幻灯片
-    await startSlideshow(pick.image_query || `${pick.city} skyline`);
-
-    // 10) 标题与景点
-    cityTitle.textContent = `${pick.city}, ${pick.country}`;
+    // 标题与景点
+    cityTitle.textContent = pick.country
+      ? `${pick.city}, ${pick.country}`
+      : pick.city;
     sights.innerHTML =
       (pick.must_see || []).map((s) => `<li>${s}</li>`).join("") ||
-      "<li>—</li>";
+      "<li>在地图上探索这座城市吧 🗺️</li>";
 
-    // 11) 距离
+    // 距离
     if (userLoc) {
       const km = haversine(userLoc.lat, userLoc.lng, g.lat, g.lng);
       distance.textContent = `${km.toFixed(0)} km from your location`;
     } else {
       distance.textContent = "Location permission not granted";
     }
+
+    // 照片轮播（不阻塞抽屉打开）
+    renderPhotos(pick.image_query || `${pick.city} skyline`);
 
     drawer.classList.add("open");
   } catch (e) {
@@ -901,15 +821,8 @@ function showResult(text, timeout = 3500) {
   if (!el) {
     el = document.createElement("div");
     el.id = "__result_banner";
-    el.style.position = "fixed";
-    el.style.top = "20px";
-    el.style.left = "50%";
-    el.style.transform = "translateX(-50%)";
-    el.style.padding = "10px 14px";
-    el.style.background = "rgba(0,0,0,0.7)";
-    el.style.color = "#fff";
-    el.style.borderRadius = "8px";
-    el.style.zIndex = 2000;
+    el.className = "result-banner";
+    el.style.display = "none";
     document.body.appendChild(el);
   }
   el.textContent = text;
